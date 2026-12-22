@@ -1,6 +1,7 @@
 import type {
   ChordSymbol, Jump, Lyric, Marker, MeasureInfo, NoteEvent, Part, RestEvent, Score, TempoChange, TextMark, Volta,
 } from './types';
+import { readDrumset } from './drums';
 import { childNum, childText, has, kid, kids, parseFraction, parseXml, type XEl } from './xml';
 
 const DURATION_TYPES: Record<string, number> = {
@@ -282,7 +283,7 @@ function readStaff(staffEl: XEl, staffIdx: number, measures: MeasureInfo[], ctx:
             }
             const tick = m.tick + cursor;
             if (c.nodeName === 'Rest') {
-              res.rests.push({ tick, duration: dur, measure: mi, staff: staffIdx, voice: voiceIdx, ...notation });
+              res.rests.push({ tick, duration: dur, measure: mi, staff: staffIdx, voice: voiceIdx, ...notation, hidden: childNum(c, 'visible') === 0 || undefined });
             } else {
               const lyrics: Lyric[] = kids(c, 'Lyrics').map((l) => ({
                 verse: childNum(l, 'no') ?? 0,
@@ -305,7 +306,7 @@ function readStaff(staffEl: XEl, staffIdx: number, measures: MeasureInfo[], ctx:
                 if (has(n, 'endSpanner')) tieFromPrev = true; // 구형식
                 res.notes.push({
                   tick, duration: dur, pitch, measure: mi, staff: staffIdx, voice: voiceIdx,
-                  tpc: childNum(n, 'tpc'), chordId,
+                  tpc: childNum(n, 'tpc'), chordId, head: childText(n, 'head')?.trim(),
                   stemDirection: stem === 'up' || stem === 'down' ? stem : undefined,
                   ...notation,
                   tieToNext, tieFromPrev, lyrics: ni === 0 ? lyrics : [],
@@ -339,15 +340,23 @@ export function parseMscx(text: string): Score {
   // 파트와 보표 연결 (파트 안의 Staff 순서 = 악보 본문의 Staff 순서)
   const parts: Part[] = [];
   let staffCounter = 0;
+  /** 악보 본문에 음자리표가 따로 없을 때 쓰는 보표별 기본 음자리표 */
+  const defaultClefs: string[] = [];
   for (const p of kids(scoreEl, 'Part')) {
     const inst = kid(p, 'Instrument');
-    const staves = kids(p, 'Staff').map(() => staffCounter++);
+    const staves = kids(p, 'Staff').map((s) => {
+      const type = kid(s, 'StaffType');
+      const perc = type?.getAttribute('group') === 'percussion';
+      defaultClefs[staffCounter] = (childText(s, 'defaultConcertClef') ?? childText(s, 'defaultClef') ?? (perc ? 'PERC' : 'G')).trim();
+      return staffCounter++;
+    });
     const name = (childText(p, 'trackName') || (inst && childText(inst, 'longName')) || `파트 ${parts.length + 1}`).trim();
     parts.push({
       id: p.getAttribute('id') ?? String(parts.length + 1),
       name,
       instrumentId: (inst && (childText(inst, 'instrumentId') ?? inst.getAttribute('id'))) || '',
       staves,
+      drumset: inst && childNum(inst, 'useDrumset') === 1 ? readDrumset(inst) : undefined,
     });
   }
 
@@ -355,14 +364,14 @@ export function parseMscx(text: string): Score {
   if (staffEls.length === 0) throw new Error('악보에 보표가 없습니다');
   const { measures, voltas } = readMeasures(staffEls[0], ctx);
 
-  const staffClefs = staffEls.map((s) => {
+  const staffClefs = staffEls.map((s, i) => {
     for (const mEl of kids(s, 'Measure')) {
       for (const v of kids(mEl, 'voice')) {
         const clef = kid(v, 'Clef');
         if (clef) return (childText(clef, 'concertClefType') ?? childText(clef, 'subtype') ?? 'G').trim();
       }
     }
-    return 'G';
+    return defaultClefs[i] ?? 'G';
   });
 
   const notes: NoteEvent[] = [];

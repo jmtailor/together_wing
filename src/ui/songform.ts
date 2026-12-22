@@ -3,6 +3,7 @@
  * 버튼을 누르면 그 구간으로 이동. ✎로 직접 고쳐 쓸 수 있다 (곡마다 이 기기에 저장).
  */
 import type { Score } from '../core/types';
+import type { LoopHandle } from './loop';
 import type { PracticeHandle } from './practice';
 
 export interface Section {
@@ -52,7 +53,7 @@ export function matchSections(names: string[], sections: Section[]): (number | n
   });
 }
 
-export function mountSongform(card: HTMLElement, key: string, score: Score, practice: PracticeHandle, practiceRoot: HTMLElement) {
+export function mountSongform(card: HTMLElement, key: string, score: Score, practice: PracticeHandle, practiceRoot: HTMLElement, loop: LoopHandle) {
   const sections = playedSections(score, practice.timeline);
   const storeKey = `songform:${key}`;
   const read = () => {
@@ -77,9 +78,10 @@ export function mountSongform(card: HTMLElement, key: string, score: Score, prac
   let active = -1;
 
   function build() {
-    const value = read() || auto;
-    const names = splitForm(value);
-    const map = matchSections(names, sections);
+    // 직접 고친 송폼이 없으면 악보의 구간을 그대로 쓴다 ("DD-INT2-DD"처럼 -가 든 이름도 한 구간)
+    const own = read();
+    const names = own ? splitForm(own) : sections.map((s) => s.label);
+    const map = own ? matchSections(names, sections) : sections.map((_, i) => i);
     chipsEl.replaceChildren();
     chips = names.map((n, i) => {
       const el = document.createElement('button');
@@ -89,7 +91,11 @@ export function mountSongform(card: HTMLElement, key: string, score: Score, prac
       el.setAttribute('role', 'listitem');
       const section = map[i];
       if (section == null) el.disabled = true;
-      else el.addEventListener('click', () => practice.seek(sections[section].time));
+      else el.addEventListener('click', () => {
+        // 반복 중이면 누른 구간으로 반복을 옮긴다
+        if (loop.on) loop.loopSection(sections[section].time);
+        practice.seek(sections[section].time);
+      });
       chipsEl.appendChild(el);
       return { el, section };
     });

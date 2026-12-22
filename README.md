@@ -5,7 +5,7 @@
 
 - 형태: PWA(웹앱). 안드로이드와 아이폰 모두 브라우저에서 홈 화면에 설치해 사용
 - 악보 전달: 각자 받은 `.mscz` 파일을 앱에서 직접 연다 (서버 없음, 파일은 기기 밖으로 나가지 않음)
-- 재생 음색: 피아노 (MVP)
+- 재생 음색: 피아노, 드럼 파트는 드럼 소리
 
 ## 진행 단계
 
@@ -14,7 +14,7 @@
 | P0 | `.mscz` 파서: 파트·음표·가사·조성·템포·반복/점프 읽기, 연주 순서 전개 | 완료 |
 | P1 | 악보 표시 (VexFlow, 원본 줄바꿈·코드·가사) | 시험판 |
 | P2 | 파트별 재생, 믹서(음량/뮤트/솔로/템포), 재생 커서 | 시험판 |
-| P3 | 재생 커서 동기화, 구간 반복 | |
+| P3 | 드럼 보표·드럼 소리, 구간 반복(마디 고르기, 송폼 구간) | 시험판 |
 | P4 | PWA 설치, 안드로이드·아이폰 실기기 테스트 | |
 
 ## 구조
@@ -23,6 +23,8 @@
 - `src/core/parseMscx.ts` — MuseScore XML → 파트, 마디, 음표, 가사, 템포, 볼타, 점프/마커
 - `src/core/unroll.ts` — 도돌이표·1·2번 괄호·D.C./D.S./Coda/Fine 을 실제 연주 순서로 펼침
 - `src/core/timeline.ts` — 펼친 순서를 초 단위 재생 타임라인으로 (붙임줄 합치기, 반복 회차별 가사)
+- `src/core/drums.ts` — 드럼 악기표: 파일의 `<Drum>` 정보(줄 위치·음표머리·기둥)와 기본표
+- `src/core/loop.ts` — 고른 마디를 펼친 연주 순서 위의 반복 구간으로
 - `src/report/scoreReport.ts` — 점검 리포트 (웹 화면과 CLI 공용)
 
 ### 반복 규칙과 MuseScore 호환
@@ -46,3 +48,5 @@ npm run dev                          # 웹 화면
 ## 음원 라이선스
 
 `public/audio/piano/` 의 피아노 소리는 Salamander Grand Piano V3 (Alexander Holm, CC BY 3.0) 입니다. 자세한 내용은 같은 폴더의 `LICENSE.txt`.
+
+`public/audio/drums/` 의 드럼 소리는 MuseScore 기본 음원 MuseScore_General (S. Christian Collins 외, MIT) 에서 뽑았습니다. 자세한 내용은 같은 폴더의 `LICENSE.txt`.
