@@ -6,6 +6,8 @@
   --score-filter: none; --chip-on: #ffcf33; --chip-on-fg: #1a1400; --chip-glow: rgba(255, 207, 51, .55);
   --logo-dot: #e0a800; --logo-ing: #b98a00;
 }
+/* 밝게를 고르면 only: 휴대폰·브라우저의 '웹페이지 어둡게' 기능이 색을 다시 뒤집지 못하게 한다 */
+:root[data-theme="light"] { color-scheme: only light; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
