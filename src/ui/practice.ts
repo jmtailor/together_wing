@@ -4,11 +4,20 @@
 import { Player } from '../audio/player';
 import type { Score } from '../core/types';
 import type { RenderedScore } from '../render/renderScore';
+import type { LoopRange } from '../core/loop';
 import type { Timeline } from '../core/timeline';
 import { createKnob, type KnobOptions } from './knob';
 
-/** 연습 화면 손잡이: 호출하면 정리, seek로 위치 이동. 위치가 바뀔 때마다 root에 'practice:time'(detail=초) 이벤트 */
-export type PracticeHandle = (() => void) & { seek(t: number): void; timeline: Timeline };
+/** 연습 화면 손잡이: 호출하면 정리, seek로 위치 이동, setLoop로 구간 반복. 위치가 바뀔 때마다 root에 'practice:time'(detail=초) 이벤트 */
+export type PracticeHandle = (() => void) & {
+  seek(t: number): void;
+  position(): number;
+  setLoop(range: LoopRange | null): void;
+  setLoopCountIn(on: boolean): void;
+  /** 다음에 누르는 마디를 이동 대신 onPick으로 받는다 (null이면 취소). chosen 은 미리 표시할 마디 */
+  pickMeasure(hint: string | null, onPick?: (measure: number) => void, chosen?: number): void;
+  timeline: Timeline;
+};
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -90,6 +99,41 @@ export function mountPractice(root: HTMLElement, score: Score, rendered: Rendere
     return { hl, line };
   });
   let lastSystem = -1;
+  let picking: ((measure: number) => void) | null = null;
+
+  /** 반복 구간(또는 고르는 중인 마디)을 악보에 칠하고 양 끝에 세로 막대를 긋는다 */
+  let shades: SVGElement[] = [];
+  function shade(measures: number[], first?: number, last?: number) {
+    shades.forEach((el) => el.remove());
+    shades = [];
+    const rect = (mi: number, x: number, width: number, cls: string) => {
+      const box = rendered.measureBoxes[mi];
+      const el = document.createElementNS(SVG_NS, 'rect');
+      el.setAttribute('class', cls);
+      el.setAttribute('x', String(x));
+      el.setAttribute('y', String(box.top));
+      el.setAttribute('width', String(width));
+      el.setAttribute('height', String(box.bottom - box.top));
+      const svg = rendered.systems[box.system];
+      svg.insertBefore(el, svg.firstChild);
+      shades.push(el);
+    };
+    for (const mi of new Set(measures)) {
+      const box = rendered.measureBoxes[mi];
+      if (box) rect(mi, box.x, box.width, 'loop-hl');
+    }
+    const a = first === undefined ? undefined : rendered.measureBoxes[first];
+    const b = last === undefined ? undefined : rendered.measureBoxes[last];
+    if (a) rect(first!, a.x, 5, 'loop-edge');
+    if (b) rect(last!, b.x + b.width - 5, 5, 'loop-edge');
+  }
+  const loopMeasures = (r: LoopRange) => tl.measures.slice(r.from, r.to + 1).map((m) => m.measure);
+  let loopRange: LoopRange | null = null;
+  const shadeLoop = () => {
+    if (!loopRange) return shade([]);
+    const ms = loopMeasures(loopRange);
+    shade(ms, ms[0], ms[ms.length - 1]);
+  };
 
   function locate(t: number) {
     // 지금 시각이 펼친 순서의 몇 번째 마디인지 (이진 탐색)
@@ -137,7 +181,7 @@ export function mountPractice(root: HTMLElement, score: Score, rendered: Rendere
     c.hl.setAttribute('y', String(box.top));
     c.hl.setAttribute('width', String(box.width));
     c.hl.setAttribute('height', String(box.bottom - box.top));
-    if (box.system !== lastSystem && player.playing) {
+    if (box.system !== lastSystem && player.playing && !picking) {
       // 악보 칸(스크롤 프레임) 안에서 지금 줄이 보이도록 넘긴다
       const svg = rendered.systems[box.system];
       const frame = svg.closest<HTMLElement>('.stage');
@@ -178,8 +222,8 @@ export function mountPractice(root: HTMLElement, score: Score, rendered: Rendere
     }
     try {
       status.hidden = false;
-      status.textContent = '피아노 소리를 준비하는 중…';
-      await player.ensureAudio((d, n) => (status.textContent = `피아노 소리를 준비하는 중… ${d}/${n}`));
+      status.textContent = '소리를 준비하는 중…';
+      await player.ensureAudio((d, n) => (status.textContent = `소리를 준비하는 중… ${d}/${n}`));
       status.hidden = true;
       player.play();
     } catch (e) {
@@ -286,11 +330,16 @@ export function mountPractice(root: HTMLElement, score: Score, rendered: Rendere
 
   // 악보의 마디를 누르면 그 마디부터 (지금 위치 이후 처음 나오는 차례로)
   rendered.systems.forEach((svg, si) => {
-    svg.addEventListener('click', (ev) => {
+    // svg는 그려진 선·음표 위에서만 눌리므로, 빈 곳도 눌리게 감싼 칸에서 받는다
+    svg.parentElement!.addEventListener('click', (ev) => {
       const r = svg.getBoundingClientRect();
       const x = ((ev.clientX - r.left) / r.width) * rendered.systemWidth;
       const mi = rendered.measureBoxes.findIndex((b) => b && b.system === si && x >= b.x && x < b.x + b.width);
       if (mi < 0) return;
+      if (picking) {
+        picking(mi);
+        return;
+      }
       const now = player.position();
       const occ = tl.measures.filter((pm) => pm.measure === mi);
       if (!occ.length) return;
@@ -309,6 +358,26 @@ export function mountPractice(root: HTMLElement, score: Score, rendered: Rendere
     seek(t: number) {
       player.seek(t);
       drawCursor(t);
+    },
+    position: () => player.position(),
+    setLoop(range: LoopRange | null) {
+      loopRange = range;
+      shadeLoop();
+      player.setLoop(range);
+      drawCursor(player.position());
+    },
+    setLoopCountIn(on: boolean) {
+      player.loopCountIn = on;
+    },
+    pickMeasure(hint: string | null, onPick?: (measure: number) => void, chosen?: number) {
+      picking = hint && onPick ? onPick : null;
+      status.hidden = !picking;
+      status.textContent = hint ?? '';
+      status.classList.toggle('picking', !!picking);
+      if (chosen !== undefined) shade([chosen], chosen);
+      else if (picking) shade([]);
+      else shadeLoop();
+      if (picking) rendered.systems[0]?.closest('.stage')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     },
     timeline: tl,
   });

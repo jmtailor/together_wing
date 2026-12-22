@@ -6,7 +6,8 @@ import {
   Accidental, Barline, Beam, Dot, Formatter, ModifierPosition,
   Renderer, Stave, StaveConnector, StaveNote, StaveText, StaveTie, StemmableNote, Tuplet, Voice, VoltaType,
 } from 'vexflow/bravura';
-import type { MeasureInfo, NoteEvent, RestEvent, Score } from '../core/types';
+import { drumNote } from '../core/drums';
+import type { DrumNote, MeasureInfo, NoteEvent, RestEvent, Score } from '../core/types';
 
 /** 한 줄의 가상 폭. 실제 화면에서는 SVG viewBox로 비율을 맞춘다 */
 const SYSTEM_WIDTH = 1000;
@@ -53,6 +54,48 @@ export function spellNote(pitch: number, tpc?: number): string {
   return `${letter}${acc}/${octave}`;
 }
 
+/** 타악기 음표머리 → SMuFL 기호 [검은 음표, 2분음표, 온음표]. normal 은 VexFlow 기본값을 쓴다 */
+const DRUM_HEADS: Record<string, [string, string, string]> = {
+  cross: ['\uE0A9', '\uE0A8', '\uE0A7'],
+  xcircle: ['\uE0B3', '\uE0B2', '\uE0B1'],
+  diamond: ['\uE0DB', '\uE0D9', '\uE0D8'],
+  slashed1: ['\uE0CF', '\uE0D1', '\uE0D3'],
+  slashed2: ['\uE0D0', '\uE0D2', '\uE0D4'],
+  'triangle-up': ['\uE0BE', '\uE0BD', '\uE0BB'],
+  'triangle-down': ['\uE0C7', '\uE0C6', '\uE0C4'],
+  plus: ['\uE0AF', '\uE0AE', '\uE0AD'],
+  noteheadHeavyX: ['\uE0F8', '\uE0F8', '\uE0F8'],
+  noteheadHeavyXHat: ['\uE0F9', '\uE0F9', '\uE0F9'],
+};
+
+/** 오선 위치(맨 위 줄 0, 아래로 +1)를 타악기 음자리표의 VexFlow 음 이름으로. 0 → f/5 */
+export function drumLineKey(line: number): string {
+  const idx = 5 * 7 + 3 - line;
+  return `${'cdefgab'[idx % 7]}/${Math.floor(idx / 7)}`;
+}
+
+/** 보표가 드럼이면 그 음의 위치·머리·기둥, 아니면 undefined */
+function drumOf(score: Score, n: NoteEvent): DrumNote | undefined {
+  const kit = score.parts.find((p) => p.staves.includes(n.staff))?.drumset;
+  if (!kit) return undefined;
+  const base = drumNote(kit, n.pitch);
+  return n.head && DRUM_HEADS[n.head] ? { ...base, head: n.head } : base;
+}
+
+const noteKey = (score: Score, n: NoteEvent) => {
+  const drum = drumOf(score, n);
+  return drum ? drumLineKey(drum.line) : spellNote(n.pitch, n.tpc);
+};
+
+/** 화음 안 음표를 VexFlow가 요구하는 순서(아래 → 위)로 */
+function sortChord(score: Score, notes: NoteEvent[]): NoteEvent[] {
+  return [...notes].sort((a, b) => {
+    const da = drumOf(score, a);
+    const db = drumOf(score, b);
+    return da && db ? db.line - da.line : a.pitch - b.pitch;
+  });
+}
+
 export interface MeasureBox {
   system: number;
   /** 가상 좌표 (SYSTEM_WIDTH 기준) */
@@ -77,12 +120,27 @@ export interface RenderedScore {
 function minMeasureWidth(score: Score, mi: number): number {
   let maxEvents = 1;
   let lyricChars = 0;
+  let chordWidth = 0;
   score.staffClefs.forEach((_, st) => {
     for (const list of eventsFor(score, mi, st).values()) maxEvents = Math.max(maxEvents, list.length);
   });
   for (const n of score.notes) if (n.measure === mi) for (const l of n.lyrics) lyricChars = Math.max(lyricChars, l.text.length);
+  // 두 성부 드럼은 성부마다 치는 자리가 달라 서로 다른 박 위치 수만큼 자리가 필요하다
+  if (score.parts.some((p) => p.drumset)) {
+    const ticks = new Set<number>();
+    for (const n of score.notes) if (n.measure === mi) ticks.add(n.tick);
+    for (const r of score.rests) if (r.measure === mi) ticks.add(r.tick);
+    maxEvents = Math.max(maxEvents, ticks.size);
+    // 옆 마디 드럼이 빽빽해 좁아져도 코드 글자끼리 겹치지 않게
+    const m = score.measures[mi];
+    const chords = score.chords.filter((c) => c.measure === mi).sort((a, b) => a.tick - b.tick);
+    chords.slice(1).forEach((c, i) => {
+      const share = (c.tick - chords[i].tick) / m.length;
+      if (share > 0) chordWidth = Math.max(chordWidth, ((chords[i].text.length * 9 + 12) / share) * 1.2);
+    });
+  }
   const perEvent = 26 + (lyricChars > 1 ? 6 : 0);
-  return 36 + maxEvents * perEvent;
+  return 36 + Math.max(maxEvents * perEvent, chordWidth);
 }
 
 /**
@@ -106,11 +164,12 @@ export function layoutSystems(score: Score, width = SYSTEM_WIDTH): number[][] {
   for (const g of groups) {
     const widths = g.map((mi) => minMeasureWidth(score, mi));
     const head = 70 + Math.abs(score.measures[g[0]].keySig) * 9;
-    const total = widths.reduce((a, b) => a + b, 0) + head;
-    const lines = Math.max(1, Math.ceil(total / usable));
+    // 줄마다 음자리표·조표 자리(head)를 뺀 폭에 마디를 채운다
+    const total = widths.reduce((a, b) => a + b, 0);
+    const lines = Math.max(1, Math.ceil(total / (usable - head)));
     // 줄 수를 정한 뒤, 남은 폭을 남은 줄 수로 나눠 가며 고르게 채운다
     let line: number[] = [];
-    let acc = head;
+    let acc = 0;
     let remaining = total;
     let linesLeft = lines;
     g.forEach((mi, k) => {
@@ -121,7 +180,7 @@ export function layoutSystems(score: Score, width = SYSTEM_WIDTH): number[][] {
         remaining -= acc;
         linesLeft--;
         line = [];
-        acc = head;
+        acc = 0;
       }
       line.push(mi);
       acc += widths[k];
@@ -190,6 +249,7 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
   const measureBoxes: MeasureBox[] = [];
   const svgs: SVGSVGElement[] = [];
 
+  const isDrumStaff = score.staffClefs.map((_, st) => score.parts.some((p) => p.drumset && p.staves.includes(st)));
   // 보표별로 가사 절 수 (가사 공간 확보용)
   const verseCount = score.staffClefs.map((_, st) => {
     let max = 0;
@@ -203,7 +263,7 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
     let lowest = base;
     for (const n of score.notes) {
       if (n.staff !== st) continue;
-      const [name, oct] = spellNote(n.pitch, n.tpc).split('/');
+      const [name, oct] = noteKey(score, n).split('/');
       const idx = Number(oct) * 7 + 'cdefgab'.indexOf(name[0]);
       lowest = Math.min(lowest, idx);
     }
@@ -215,7 +275,8 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
     staffTop.push(y);
     y += STAFF_HEIGHT + STAFF_GAP + (verseCount[st] ? lyricTop[st] - 10 + verseCount[st] * LYRIC_LINE : 0);
   }
-  const systemHeight = y - STAFF_GAP + 20;
+  // 맨 아래가 드럼이면 킥 기둥과 꼬리가 내려갈 자리를 더 둔다
+  const systemHeight = y - STAFF_GAP + (isDrumStaff[staffCount - 1] ? 48 : 20);
 
   // 줄을 넘어가는 붙임줄: (보표:성부:음높이) → 시작 음표
   let pendingTies = new Map<string, TieStart>();
@@ -245,12 +306,21 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
     });
     const totalW = weights.reduce((a, b) => a + b, 0);
     const flexible = usable - firstExtra;
+    let widths = weights.map((w) => (w / totalW) * flexible);
+    // 음표가 많은 마디가 좁아져 세로줄을 넘으면, 필요한 폭을 먼저 주고 남는 폭을 나눈다
+    const needs = sysMeasures.map((mi) => minMeasureWidth(score, mi));
+    if (widths.some((w, k) => w < needs[k])) {
+      const sum = needs.reduce((a, b) => a + b, 0);
+      const spare = Math.max(0, flexible - sum);
+      const scale = Math.min(1, flexible / sum);
+      widths = needs.map((n, k) => n * scale + (weights[k] / totalW) * spare);
+    }
     let x = LEFT_MARGIN;
     const newTies = new Map<string, TieStart>();
 
     sysMeasures.forEach((mi, k) => {
       const m = score.measures[mi];
-      const width = (weights[k] / totalW) * flexible + (k === 0 ? firstExtra : 0);
+      const width = widths[k] + (k === 0 ? firstExtra : 0);
       const staves: Stave[] = [];
       const rehearsalQueue: { stave: Stave; text: string }[] = [];
       for (let st = 0; st < staffCount; st++) {
@@ -258,8 +328,8 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
         const clef = CLEFS[score.staffClefs[st]] ?? CLEFS.G;
         if (k === 0) {
           stave.addClef(clef.clef, 'default', clef.annotation);
-          stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C');
-        } else if (keyChanged(score, mi)) {
+          if (!isDrumStaff[st]) stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C');
+        } else if (keyChanged(score, mi) && !isDrumStaff[st]) {
           stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C', KEY_NAMES[score.measures[mi - 1].keySig]);
         }
         if (timeChanged(score, mi)) stave.addTimeSignature(`${m.timeSig.n}/${m.timeSig.d}`);
@@ -311,6 +381,7 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
       const beams: Beam[] = [];
       const tuplets: Tuplet[] = [];
       const ties: StaveTie[] = [];
+      const drumHeads: { note: StaveNote; size: 0 | 1 | 2; heads: ([string, string, string] | undefined)[] }[] = [];
       const lyricQueue: { note: StaveNote; staff: number; verse: number; text: string }[] = [];
       const placed: { staff: number; tick: number; note: StaveNote }[] = [];
       for (let st = 0; st < staffCount; st++) {
@@ -318,6 +389,7 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
         const voices: Voice[] = [];
         const byVoice = eventsFor(score, mi, st);
         const multiVoice = byVoice.size > 1;
+        const drums = isDrumStaff[st];
         for (const [voiceIdx, events] of [...byVoice.entries()].sort((a, b) => a[0] - b[0])) {
           const tickables: StaveNote[] = [];
           const tupletGroups = new Map<number, StaveNote[]>();
@@ -326,20 +398,25 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
             const nt = e.rest ?? e.notes![0];
             const isMeasureRest = !!e.rest && e.rest.durationType === 'measure';
             const dur = isMeasureRest ? 'w' : DURATIONS[nt.durationType] ?? 'q';
-            const keys = e.notes ? [...e.notes].sort((a, b) => a.pitch - b.pitch).map((n) => spellNote(n.pitch, n.tpc)) : [clef.restKey];
+            const sorted = e.notes ? sortChord(score, e.notes) : [];
+            // 두 성부 드럼은 쉼표를 위아래로 갈라 서로 겹치지 않게
+            const restKey = drums && multiVoice ? (voiceIdx % 2 === 0 ? 'f/5' : 'e/4') : clef.restKey;
+            const keys = e.notes ? sorted.map((n) => noteKey(score, n)) : [restKey];
+            const drumStem = drums && e.notes ? drumOf(score, sorted[0])!.stem : undefined;
+            const stem = e.notes?.[0].stemDirection ?? drumStem;
             const note = new StaveNote({
               keys,
               duration: dur + (e.rest ? 'r' : ''),
               clef: clef.clef,
               dots: isMeasureRest ? 0 : nt.dots,
               alignCenter: isMeasureRest,
-              autoStem: !multiVoice && !e.notes?.[0].stemDirection,
+              autoStem: !multiVoice && !stem,
             });
             if (multiVoice) note.setStemDirection(voiceIdx % 2 === 0 ? 1 : -1);
-            else if (e.notes?.[0].stemDirection) note.setStemDirection(e.notes[0].stemDirection === 'up' ? 1 : -1);
+            else if (stem) note.setStemDirection(stem === 'up' ? 1 : -1);
+            if (e.rest?.hidden) note.renderOptions.draw = false;
             if (!isMeasureRest && nt.dots) Dot.buildAndAttach([note], { all: true });
             if (e.notes) {
-              const sorted = [...e.notes].sort((a, b) => a.pitch - b.pitch);
               for (const l of e.notes.flatMap((n) => n.lyrics)) {
                 if (l.text) lyricQueue.push({ note, staff: st, verse: l.verse, text: l.text });
               }
@@ -358,6 +435,10 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
                 }
                 if (n.tieToNext) newTies.set(key, { note, index: idx });
               });
+            }
+            if (drums && e.notes) {
+              const size = nt.durationType === 'whole' ? 2 : nt.durationType === 'half' ? 1 : 0;
+              drumHeads.push({ note, size, heads: sorted.map((n) => DRUM_HEADS[drumOf(score, n)!.head]) });
             }
             if (nt.tuplet) {
               const g = tupletGroups.get(nt.tuplet.id) ?? [];
@@ -378,10 +459,10 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
           const beamable = tickables.filter((n) => !n.isRest()) as StemmableNote[];
           beams.push(...Beam.generateBeams(beamable, {
             groups: Beam.getDefaultBeamGroups(`${m.timeSig.n}/${m.timeSig.d}`),
-            maintainStemDirections: multiVoice,
+            maintainStemDirections: multiVoice || drums,
           }));
         }
-        if (voices.length) Accidental.applyAccidentals(voices, KEY_NAMES[m.keySig] ?? 'C');
+        if (voices.length && !drums) Accidental.applyAccidentals(voices, KEY_NAMES[m.keySig] ?? 'C');
         staffVoices.push(voices);
         allVoices.push(...voices);
       }
@@ -390,6 +471,12 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
         staffVoices.forEach((vs) => vs.length && formatter.joinVoices(vs));
         const avail = staves[0].getNoteEndX() - staves[0].getNoteStartX() - 12;
         formatter.format(allVoices, Math.max(avail, 20));
+        // 기둥 방향이 정해지면 음표머리가 새로 만들어지므로, 드럼 머리는 그리기 직전에 바꾼다
+        for (const h of drumHeads) {
+          h.heads.forEach((glyphs, i) => {
+            if (glyphs) h.note.noteHeads[i].setText(glyphs[h.size]);
+          });
+        }
         staffVoices.forEach((vs, st) => vs.forEach((v) => v.draw(ctx, staves[st])));
       }
       beams.forEach((b) => b.setContext(ctx).draw());

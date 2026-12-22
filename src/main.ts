@@ -2,7 +2,8 @@ import { loadScore } from './core/mscz';
 import type { Score } from './core/types';
 import { renderScore } from './render/renderScore';
 import { mountPractice } from './ui/practice';
-import { mountSongform } from './ui/songform';
+import { mountLoop } from './ui/loop';
+import { mountSongform, playedSections } from './ui/songform';
 import { initTheme } from './ui/theme';
 import { scoreReport } from './report/scoreReport';
 import { renderMarkdown } from './ui/markdown';
@@ -80,7 +81,8 @@ async function show(name: string, score: Score) {
   const practice = mountPractice(practiceRoot, score, rendered);
   unmount = practice;
   unmountSongform?.();
-  unmountSongform = mountSongform(songformCard, songKey, score, practice, practiceRoot);
+  const loop = mountLoop(extras, score, practice, playedSections(score, practice.timeline));
+  unmountSongform = mountSongform(songformCard, songKey, score, practice, practiceRoot, loop);
   // 재생 막대는 화면 맨 아래에 따로 고정
   transportBar.replaceChildren(...practiceRoot.querySelectorAll('.transport, .t-status'));
   transportBar.hidden = false;

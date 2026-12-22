@@ -1,6 +1,7 @@
 /**
  * 파트별 재생 엔진 (Web Audio).
  * - 피아노 소리: Salamander Grand Piano 샘플(앱에 포함)을 음높이에 맞춰 늘이고 줄여 재생
+ * - 드럼 파트: MuseScore 기본 드럼 소리(앱에 포함), GM 타악기 번호별 한 번 치는 소리
  * - 파트마다 GainNode 하나: 음량·뮤트·솔로
  * - 반복을 펼친 타임라인(timeline.ts)을 그대로 재생하므로 MuseScore 재생 순서와 같다
  */
@@ -24,6 +25,22 @@ function nearestSample(pitch: number): number {
   const base = Math.floor(pitch / 3) * 3; // C, D#, F#, A 는 3반음 간격
   const cand = pitch - base <= 1 ? base : base + 3;
   return Math.min(SAMPLE_MAX, Math.max(SAMPLE_MIN, cand));
+}
+
+/** 드럼 샘플이 있는 GM 타악기 번호 */
+const DRUM_MIN = 35;
+const DRUM_MAX = 81;
+const OPEN_HAT = 46;
+const HI_HATS = new Set([42, 44, OPEN_HAT]);
+const drumSample = (pitch: number) => (pitch >= DRUM_MIN && pitch <= DRUM_MAX ? pitch : 37);
+const drumUrl = (pitch: number) => `${import.meta.env.BASE_URL}audio/drums/${pitch}.mp3`;
+
+/** mp3 앞에 붙는 짧은 무음 길이(초). 브라우저마다 달라서 직접 재고 건너뛴다 */
+export function leadingSilence(data: Float32Array, sampleRate: number): number {
+  let peak = 0;
+  for (const v of data) peak = Math.max(peak, Math.abs(v));
+  const i = data.findIndex((v) => Math.abs(v) > peak * 0.02);
+  return Math.max(0, i / sampleRate - 0.001);
 }
 
 /** 짧은 사인파 딸깍 소리 (잡음 없이 부드럽게 시작해 빨리 사라짐) */
@@ -50,6 +67,22 @@ export interface ChannelState {
 
 type Listener = () => void;
 
+/** 예약 중인 한 바퀴 (반복이 없으면 하나뿐) */
+interface Pass {
+  /** 악보 위치 [from, to) 초 */
+  from: number;
+  to: number;
+  /** from 을 연주하는 오디오 시각 */
+  ctxStart: number;
+  /** 이 바퀴로 넘어오는 오디오 시각 (카운트가 있으면 카운트 시작) */
+  since: number;
+  /** ctxStart 앞에 4박 카운트가 있는지 */
+  count: boolean;
+  /** 다음에 예약할 음·박 번호 */
+  ni: number;
+  bi: number;
+}
+
 export class Player {
   readonly timeline: Timeline;
   readonly channels: ChannelState[];
@@ -58,9 +91,11 @@ export class Player {
   private gains: GainNode[] = [];
   private buffers = new Map<number, AudioBuffer>();
   private sources = new Set<AudioBufferSourceNode>();
+  private drums = new Map<number, { buffer: AudioBuffer; offset: number }>();
+  private drumStaves: Set<number>;
+  /** 아직 울리는 열린 하이햇 */
+  private openHat: { env: GainNode; when: number } | null = null;
   private staffToChannel = new Map<number, number>();
-  private startCtxTime = 0;
-  private startPos = 0;
   private pos = 0;
   private endTimer: number | undefined;
   /** 재생 속도 배율 (1 = 악보 템포) */
@@ -73,14 +108,16 @@ export class Player {
   metronome = { on: true, volume: 0.6 };
   /** 재생을 시작할 때 4박 카운트 */
   countIn = true;
+  /** 구간 반복에서 바퀴마다 다시 4박 카운트 */
+  loopCountIn = false;
   private metroGain: GainNode | null = null;
   private countGain: GainNode | null = null;
   /** 메트로놈 딸깍 소리 (첫 박 / 나머지 박), 미리 만들어 둔 짧은 소리 */
   private clickBufs: [AudioBuffer, AudioBuffer] | null = null;
   /** 박마다 메트로놈 시각 (원래 템포 기준 초) */
   private beats: { time: number; accent: boolean }[] = [];
-  /** 조금씩 앞당겨 예약하는 스케줄러 상태 */
-  private sched: { to: number; ctxStart: number; from: number; ni: number; bi: number } | null = null;
+  /** 조금씩 앞당겨 예약하는 스케줄러 상태: 지금 바퀴부터 예약해 둔 바퀴까지 */
+  private passes: Pass[] = [];
   private pumpTimer: number | undefined;
 
   private score: Score;
@@ -92,6 +129,7 @@ export class Player {
     const acc = accompanimentNotes(original, accStaff);
     this.score = acc.length ? { ...original, notes: [...original.notes, ...acc] } : original;
     this.timeline = buildTimeline(this.score);
+    this.drumStaves = new Set(original.parts.flatMap((p) => (p.drumset ? p.staves : [])));
     this.channels = original.parts.map((p) => ({ name: p.name, staves: p.staves, volume: 0.8, muted: false, solo: false }));
     if (acc.length) this.channels.push({ name: '반주', staves: [accStaff], volume: 0.45, muted: false, solo: false });
     this.channels.forEach((c, i) => c.staves.forEach((st) => this.staffToChannel.set(st, i)));
@@ -140,31 +178,50 @@ export class Player {
       this.applyMix();
     }
     if (this.ctx.state !== 'running') await this.ctx.resume();
-    const needed = [...new Set(this.score.notes.map((n) => nearestSample(n.pitch)))].filter((p) => !this.buffers.has(p));
+    const isDrum = (n: { staff: number }) => this.drumStaves.has(n.staff);
+    const uniq = (pitches: number[]) => [...new Set(pitches)];
+    const piano = uniq(this.score.notes.filter((n) => !isDrum(n)).map((n) => nearestSample(n.pitch))).filter((p) => !this.buffers.has(p));
+    const drums = uniq(this.score.notes.filter(isDrum).map((n) => drumSample(n.pitch))).filter((p) => !this.drums.has(p));
+    const total = piano.length + drums.length;
     let done = 0;
-    await Promise.all(
-      needed.map(async (p) => {
-        const res = await fetch(sampleUrl(p));
-        if (!res.ok) throw new Error(`피아노 음원을 불러오지 못했습니다 (${res.status})`);
-        const buf = await this.ctx!.decodeAudioData(await res.arrayBuffer());
-        this.buffers.set(p, buf);
-        onProgress?.(++done, needed.length);
+    const load = async (url: string) => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`음원을 불러오지 못했습니다 (${res.status})`);
+      const buf = await this.ctx!.decodeAudioData(await res.arrayBuffer());
+      onProgress?.(++done, total);
+      return buf;
+    };
+    await Promise.all([
+      ...piano.map(async (p) => this.buffers.set(p, await load(sampleUrl(p)))),
+      ...drums.map(async (p) => {
+        const buffer = await load(drumUrl(p));
+        this.drums.set(p, { buffer, offset: leadingSilence(buffer.getChannelData(0), buffer.sampleRate) });
       }),
-    );
+    ]);
   }
 
   /** 지금 위치(초, 악보 템포 기준) */
   position(): number {
     if (!this.playing || !this.ctx) return this.pos;
+    const pass = this.currentPass();
     // 카운트 중에는 시작 위치에 머문다
-    return this.startPos + Math.max(0, this.ctx.currentTime - this.startCtxTime) * this.rate;
+    return Math.min(pass.to, pass.from + Math.max(0, this.ctx.currentTime - pass.ctxStart) * this.rate);
+  }
+
+  private currentPass(): Pass {
+    const now = this.ctx!.currentTime;
+    let cur = this.passes[0];
+    for (const p of this.passes) if (p.since <= now) cur = p;
+    return cur;
   }
 
   /** 카운트 중이면 남은 박 수 (4,3,2,1), 아니면 0 */
   countdown(): number {
-    if (!this.playing || !this.ctx || this.ctx.currentTime >= this.startCtxTime) return 0;
-    const beat = this.beatSeconds(this.startPos) / this.rate;
-    return Math.min(4, Math.ceil((this.startCtxTime - this.ctx.currentTime) / beat));
+    if (!this.playing || !this.ctx) return 0;
+    const pass = this.currentPass();
+    if (!pass.count || this.ctx.currentTime >= pass.ctxStart) return 0;
+    const beat = this.beatSeconds(pass.from) / this.rate;
+    return Math.min(4, Math.ceil((pass.ctxStart - this.ctx.currentTime) / beat));
   }
 
   /** 위치 t(초)가 들어 있는 마디의 한 박 길이(초, 원래 템포 기준) */
@@ -182,18 +239,20 @@ export class Player {
     if (this.pos >= this.duration - 0.01) this.pos = 0;
     if (this.loop && (this.pos < this.loop.start || this.pos >= this.loop.end)) this.pos = this.loop.start;
     this.playing = true;
-    this.startPos = this.pos;
     // 처음 켤 때는 오디오 장치가 깨어날 시간을 조금 더 준다
-    let lead = this.warmedUp ? 0.08 : 0.3;
+    const lead = this.warmedUp ? 0.08 : 0.3;
     this.warmedUp = true;
-    if (withCountIn) {
-      const beat = this.beatSeconds(this.pos) / this.rate;
-      for (let k = 0; k < 4; k++) this.click(this.ctx.currentTime + lead + k * beat, k === 0, this.countGain!);
-      lead += 4 * beat;
-    }
-    this.startCtxTime = this.ctx.currentTime + lead;
-    this.schedule(this.pos, this.loop ? this.loop.end : this.duration, this.startCtxTime);
+    let start = this.ctx.currentTime + lead;
+    if (withCountIn) start = this.scheduleCount(start, this.pos);
+    this.schedule(this.pos, this.loop ? this.loop.end : this.duration, start, withCountIn);
     this.emit();
+  }
+
+  /** pos 위치의 빠르기로 4박 카운트를 예약하고, 카운트가 끝나는 오디오 시각을 돌려준다 */
+  private scheduleCount(when: number, pos: number): number {
+    const beat = this.beatSeconds(pos) / this.rate;
+    for (let k = 0; k < 4; k++) this.click(when + k * beat, k === 0, this.countGain!);
+    return when + 4 * beat;
   }
 
   /** 메트로놈 딸깍 소리 (첫 박은 높게) */
@@ -213,8 +272,20 @@ export class Player {
   /**
    * 재생 예약. 곡 전체를 한 번에 예약하면 시작할 때 버벅이므로
    * 앞으로 몇 초 분량만 예약하고, 타이머로 조금씩 이어서 예약한다.
+   * 구간 반복이면 끝나기 전에 다음 바퀴를 미리 이어 붙여 박자가 끊기지 않는다.
    */
-  private schedule(from: number, to: number, ctxStart: number) {
+  private schedule(from: number, to: number, ctxStart: number, count: boolean) {
+    this.passes = [this.makePass(from, to, ctxStart, ctxStart, count)];
+    this.pump();
+    window.clearInterval(this.pumpTimer);
+    this.pumpTimer = window.setInterval(() => this.pump(), 250);
+    window.clearTimeout(this.endTimer);
+    if (this.loop) return;
+    const endIn = (to - from) / this.rate + (ctxStart - this.ctx!.currentTime);
+    this.endTimer = window.setTimeout(() => this.reachedEnd(), Math.max(0, endIn * 1000));
+  }
+
+  private makePass(from: number, to: number, ctxStart: number, since: number, count: boolean): Pass {
     const lower = (arr: { time: number }[], t: number) => {
       let lo = 0;
       let hi = arr.length;
@@ -225,63 +296,91 @@ export class Player {
       }
       return lo;
     };
-    this.sched = { from, to, ctxStart, ni: lower(this.timeline.notes, from), bi: lower(this.beats, from) };
-    this.pump();
-    window.clearInterval(this.pumpTimer);
-    this.pumpTimer = window.setInterval(() => this.pump(), 250);
-    const endIn = (to - from) / this.rate + (ctxStart - this.ctx!.currentTime);
-    window.clearTimeout(this.endTimer);
-    this.endTimer = window.setTimeout(() => this.reachedEnd(), Math.max(0, endIn * 1000));
+    return { from, to, ctxStart, since, count, ni: lower(this.timeline.notes, from), bi: lower(this.beats, from) };
   }
 
   private pump() {
-    const sc = this.sched;
-    if (!sc || !this.ctx) return;
-    const ctx = this.ctx;
-    // 지금부터 3초 뒤까지 (원래 템포 기준 위치로 바꿔서)
-    const until = Math.min(sc.to, sc.from + (ctx.currentTime + 3 - sc.ctxStart) * this.rate);
+    if (!this.ctx || !this.passes.length) return;
+    const now = this.ctx.currentTime;
+    const horizon = now + 3;
+    let pass = this.passes[this.passes.length - 1];
+    this.pumpPass(pass, horizon);
+    while (this.loop) {
+      const passEnd = pass.ctxStart + (pass.to - pass.from) / this.rate;
+      if (passEnd >= horizon) break;
+      let start = passEnd;
+      if (this.loopCountIn) start = this.scheduleCount(passEnd, this.loop.start);
+      pass = this.makePass(this.loop.start, this.loop.end, start, passEnd, this.loopCountIn);
+      this.passes.push(pass);
+      this.pumpPass(pass, horizon);
+    }
+    // 지난 바퀴는 버린다 (지금 울리는 바퀴는 남긴다)
+    while (this.passes.length > 1 && this.passes[1].since <= now) this.passes.shift();
+  }
+
+  /** 한 바퀴 안에서 horizon(오디오 시각)까지의 음과 박을 예약 */
+  private pumpPass(sc: Pass, horizon: number) {
+    const ctx = this.ctx!;
+    const until = Math.min(sc.to, sc.from + (horizon - sc.ctxStart) * this.rate);
     const notes = this.timeline.notes;
     for (; sc.ni < notes.length && notes[sc.ni].time < until - 1e-6; sc.ni++) {
       const n = notes[sc.ni];
-      if (n.time >= sc.to - 1e-6) break;
       const ch = this.staffToChannel.get(n.staff) ?? 0;
-      const sp = nearestSample(n.pitch);
-      const buf = this.buffers.get(sp);
-      if (!buf) continue;
       const when = Math.max(ctx.currentTime, sc.ctxStart + (n.time - sc.from) / this.rate);
-      const dur = Math.max(0.05, Math.min(n.duration, sc.to - n.time) / this.rate);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.playbackRate.value = 2 ** ((n.pitch - sp) / 12);
-      const env = ctx.createGain();
-      env.gain.setValueAtTime(0, when);
-      env.gain.linearRampToValueAtTime(0.9, when + 0.004);
-      env.gain.setValueAtTime(0.9, when + dur);
-      env.gain.exponentialRampToValueAtTime(0.001, when + dur + 0.25);
-      src.connect(env).connect(this.gains[ch]);
-      src.start(when);
-      src.stop(when + dur + 0.3);
-      this.track(src);
+      if (this.drumStaves.has(n.staff)) this.hitDrum(n.pitch, when, ch);
+      else this.playPiano(n.pitch, when, Math.max(0.05, Math.min(n.duration, sc.to - n.time) / this.rate), ch);
     }
     for (; sc.bi < this.beats.length && this.beats[sc.bi].time < until - 1e-6; sc.bi++) {
       const bt = this.beats[sc.bi];
-      if (bt.time >= sc.to - 1e-6) break;
       const when = sc.ctxStart + (bt.time - sc.from) / this.rate;
       if (when < ctx.currentTime) continue;
       this.click(when, bt.accent, this.metroGain!);
     }
   }
 
+  private playPiano(pitch: number, when: number, dur: number, ch: number) {
+    const ctx = this.ctx!;
+    const sp = nearestSample(pitch);
+    const buf = this.buffers.get(sp);
+    if (!buf) return;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = 2 ** ((pitch - sp) / 12);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0, when);
+    env.gain.linearRampToValueAtTime(0.9, when + 0.004);
+    env.gain.setValueAtTime(0.9, when + dur);
+    env.gain.exponentialRampToValueAtTime(0.001, when + dur + 0.25);
+    src.connect(env).connect(this.gains[ch]);
+    src.start(when);
+    src.stop(when + dur + 0.3);
+    this.track(src);
+  }
+
+  /** 드럼은 음표 길이와 상관없이 끝까지 울린다. 하이햇만 다음 하이햇이 앞 소리를 막는다 */
+  private hitDrum(pitch: number, when: number, ch: number) {
+    const ctx = this.ctx!;
+    const drum = this.drums.get(drumSample(pitch));
+    if (!drum) return;
+    const src = ctx.createBufferSource();
+    src.buffer = drum.buffer;
+    const env = ctx.createGain();
+    env.gain.value = 0.9;
+    src.connect(env).connect(this.gains[ch]);
+    if (HI_HATS.has(pitch)) {
+      const open = this.openHat;
+      if (open && open.when < when - 1e-4) {
+        open.env.gain.setTargetAtTime(0, when, 0.015);
+        this.openHat = null;
+      }
+      if (pitch === OPEN_HAT) this.openHat = { env, when };
+    }
+    src.start(when, drum.offset);
+    this.track(src);
+  }
+
   private reachedEnd() {
     if (!this.playing) return;
-    if (this.loop) {
-      // 구간 반복: 처음으로 돌아가 다시 예약
-      this.stopSources();
-      this.pos = this.loop.start;
-      this.playing = false;
-      this.play(false);
-      return;
-    }
     this.stopSources();
     this.playing = false;
     this.pos = this.duration;
@@ -291,7 +390,8 @@ export class Player {
   private stopSources() {
     window.clearTimeout(this.endTimer);
     window.clearInterval(this.pumpTimer);
-    this.sched = null;
+    this.passes = [];
+    this.openHat = null;
     for (const src of this.sources) {
       src.onended = null;
       try {
@@ -306,6 +406,7 @@ export class Player {
   pause() {
     if (!this.playing) return;
     this.pos = this.position();
+    if (this.loop && this.pos >= this.loop.end) this.pos = this.loop.start;
     this.playing = false;
     this.stopSources();
     this.emit();
@@ -321,6 +422,8 @@ export class Player {
     const wasPlaying = this.playing;
     if (wasPlaying) this.pause();
     this.pos = Math.max(0, Math.min(this.duration, seconds));
+    // 반복 중에 구간 밖으로 옮기면 구간 처음으로
+    if (this.loop && (this.pos < this.loop.start || this.pos >= this.loop.end)) this.pos = this.loop.start;
     if (wasPlaying) this.play(false);
     this.emit();
   }
@@ -336,8 +439,8 @@ export class Player {
   setLoop(loop: { start: number; end: number } | null) {
     const wasPlaying = this.playing;
     if (wasPlaying) this.pause();
-    this.loop = loop;
-    if (loop) this.pos = loop.start;
+    this.loop = loop && loop.end - loop.start > 0.05 ? loop : null;
+    if (loop && (this.pos < loop.start || this.pos >= loop.end)) this.pos = loop.start;
     if (wasPlaying) this.play(false);
     this.emit();
   }

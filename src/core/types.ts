@@ -33,6 +33,8 @@ export interface NoteEvent extends Notation {
   chordId: number;
   /** 기둥 방향 고정 (MuseScore에서 지정한 경우) */
   stemDirection?: 'up' | 'down';
+  /** 음표머리 모양을 따로 지정한 경우 (MuseScore 이름: cross, diamond ...) */
+  head?: string;
   tieToNext: boolean;
   tieFromPrev: boolean;
   /** 같은 화음(Chord) 안에서 첫 음표에만 가사를 붙인다 */
@@ -45,6 +47,8 @@ export interface RestEvent extends Notation {
   measure: number;
   staff: number;
   voice: number;
+  /** MuseScore에서 숨긴 쉼표 */
+  hidden?: boolean;
 }
 
 export interface TextMark {
@@ -126,6 +130,17 @@ export interface Part {
   instrumentId: string;
   /** 이 파트에 속한 보표 번호들 (0부터) */
   staves: number[];
+  /** 드럼 악기표. 있으면 음높이를 음 이름이 아니라 타악기 종류(GM)로 다룬다 */
+  drumset?: Map<number, DrumNote>;
+}
+
+/** 드럼 악기표의 한 줄 */
+export interface DrumNote {
+  /** 오선 위치: 맨 위 줄 0, 반 칸 아래로 갈수록 +1 */
+  line: number;
+  /** 음표머리: MuseScore 이름(normal, cross ...) 또는 SMuFL 기호 이름 */
+  head: string;
+  stem: 'up' | 'down';
 }
 
 export interface Score {
