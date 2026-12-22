@@ -2,7 +2,7 @@
  * 반복 기호(도돌이표, 1·2번 괄호, D.C./D.S./Coda/Fine)를 실제 연주 순서로 펼친다.
  *
  * MuseScore 4의 재생 규칙(src/engraving/dom/repeatlist.cpp, RepeatList::unwind)과
- * 같은 결과를 내도록 동작을 맞췄다. MuseScore 저장소의 반복 테스트 69개
+ * 같은 결과를 내도록 동작을 맞췄다. MuseScore 저장소의 반복 테스트
  * (tests/musescoreRepeats.test.ts)로 결과를 대조한다.
  *
  * 핵심 규칙
@@ -259,7 +259,10 @@ export function unrollRepeats(measures: MeasureInfo[], voltas: Volta[]): RepeatS
           break;
         case 'VOLTA_START': {
           activeVolta = el.volta!;
-          if (!hasEnding(activeVolta, playbackCount)) {
+          // 번호가 모두 남은 반복 횟수를 넘는 괄호(예: 두 번만 도는데 3번)는 반복이 끝난 뒤 연주한다
+          const playAfterRepeats =
+            playbackCount > 1 && playbackCount >= startRef.repeatCount && firstEnding(activeVolta) > playbackCount;
+          if (!hasEnding(activeVolta, playbackCount) && !playAfterRepeats) {
             rs!.popMeasure();
             if (!rs!.isEmpty) out.push(rs!);
             do {

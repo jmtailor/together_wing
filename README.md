@@ -30,7 +30,7 @@
 ### 반복 규칙과 MuseScore 호환
 
 `unroll.ts`는 MuseScore 4의 재생 규칙(`src/engraving/dom/repeatlist.cpp`)과 같은 결과를 내도록 구현했고,
-MuseScore 저장소의 반복 테스트 69개(`repeat_tests.cpp`)로 결과를 대조합니다. 테스트 데이터는 MuseScore(GPLv3)
+MuseScore 저장소의 최신 반복 테스트(`repeat_tests.cpp`)로 결과를 대조합니다. 테스트 데이터는 MuseScore(GPLv3)
 소유라 저장소에 넣지 않고 `scripts/fetch-musescore-tests.sh`로 받아서 씁니다.
 
 ## 개발
