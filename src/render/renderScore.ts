@@ -328,7 +328,9 @@ export function renderScore(container: HTMLElement, score: Score): RenderedScore
         const clef = CLEFS[score.staffClefs[st]] ?? CLEFS.G;
         if (k === 0) {
           stave.addClef(clef.clef, 'default', clef.annotation);
-          if (!isDrumStaff[st]) stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C');
+          // 조표가 없어지는 줄머리에는 제자리표로 바뀐 것을 알린다
+          const cancel = keyChanged(score, mi) && m.keySig === 0 ? KEY_NAMES[score.measures[mi - 1].keySig] : undefined;
+          if (!isDrumStaff[st]) stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C', cancel);
         } else if (keyChanged(score, mi) && !isDrumStaff[st]) {
           stave.addKeySignature(KEY_NAMES[m.keySig] ?? 'C', KEY_NAMES[score.measures[mi - 1].keySig]);
         }
