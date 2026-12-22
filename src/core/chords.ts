@@ -1,6 +1,6 @@
 /**
  * 코드 기호(Harmony)로 피아노 반주 음을 만든다.
- * 코드가 바뀌는 곳과 매 마디 첫 박에서 베이스 + 화음을 길게 누른다(패드처럼).
+ * 코드가 적힌 곳에서 베이스 + 화음을 다음 코드나 마디 끝까지 길게 누른다(패드처럼).
  */
 import type { ChordSymbol, NoteEvent, Score } from './types';
 
@@ -69,7 +69,7 @@ export function voiceChord(sym: ChordSymbol): { bass: number; upper: number[] } 
 
 /**
  * 코드 기호로 반주 음표를 만든다. staff 는 실제 보표 뒤의 가상 번호를 쓴다.
- * 코드는 다음 코드가 나올 때까지 이어지고, 마디마다 첫 박에서 다시 친다.
+ * 코드는 그 마디 안에서만 울린다. 코드가 적히지 않은 마디와 첫 코드 앞은 쉰다.
  */
 export function accompanimentNotes(score: Score, staff: number): NoteEvent[] {
   const out: NoteEvent[] = [];
@@ -79,21 +79,9 @@ export function accompanimentNotes(score: Score, staff: number): NoteEvent[] {
   const chords = [...byTick.values()].sort((a, b) => a.tick - b.tick);
   if (chords.length === 0) return out;
   let id = 1_000_000;
-  let current: ChordSymbol | null = null;
-  let ci = 0;
   for (const m of score.measures) {
     const end = m.tick + m.length;
-    // 마디 시작 시점에 울리는 코드 (앞 마디에서 이어짐)
-    const starts: { tick: number; chord: ChordSymbol }[] = [];
-    while (ci < chords.length && chords[ci].tick < end) {
-      if (chords[ci].tick <= m.tick) current = chords[ci];
-      else starts.push({ tick: chords[ci].tick, chord: chords[ci] });
-      ci++;
-    }
-    const segs: { tick: number; chord: ChordSymbol }[] = [];
-    if (current && (starts.length === 0 || starts[0].tick > m.tick)) segs.push({ tick: m.tick, chord: current });
-    segs.push(...starts);
-    if (starts.length) current = starts[starts.length - 1].chord;
+    const segs = chords.filter((c) => c.tick >= m.tick && c.tick < end).map((chord) => ({ tick: chord.tick, chord }));
     segs.forEach((sg, k) => {
       const segEnd = k + 1 < segs.length ? segs[k + 1].tick : end;
       const v = voiceChord(sg.chord);

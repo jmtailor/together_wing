@@ -10,6 +10,7 @@ export function initTheme(btn: HTMLButtonElement) {
     if (t === 'light' || t === 'dark') theme = t;
   } catch { /* 저장 불가 */ }
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  const scheme = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   const media = matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {
     if (theme === 'auto') delete document.documentElement.dataset.theme;
@@ -17,6 +18,7 @@ export function initTheme(btn: HTMLButtonElement) {
     btn.textContent = LABEL[theme];
     btn.setAttribute('aria-label', `화면 테마: ${LABEL[theme].slice(2)}`);
     const dark = theme === 'dark' || (theme === 'auto' && media.matches);
+    scheme?.setAttribute('content', theme === 'auto' ? 'light dark' : theme === 'light' ? 'only light' : 'dark');
     meta?.setAttribute('content', dark ? '#101114' : '#f4f4f1');
   };
   btn.addEventListener('click', () => {
