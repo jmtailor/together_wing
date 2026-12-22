@@ -93,6 +93,8 @@ function readMeasures(firstStaff: XEl, ctx: ScoreContext): { measures: MeasureIn
         } else if (c.nodeName === 'KeySig') {
           const k = childNum(c, 'concertKey') ?? childNum(c, 'accidental');
           if (k !== undefined) keySig = k;
+          // '조표 없음'(custom, mode none)은 숫자 없이 저장된다 → 앞 조표를 지운다
+          else if (childNum(c, 'custom') === 1) keySig = 0;
         }
       }
     }

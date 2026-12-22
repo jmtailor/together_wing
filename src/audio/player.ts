@@ -6,6 +6,7 @@
  * - 반복을 펼친 타임라인(timeline.ts)을 그대로 재생하므로 MuseScore 재생 순서와 같다
  */
 import type { Score } from '../core/types';
+import { barPhases, beatTicks, measureBeats } from '../core/beats';
 import { accompanimentNotes } from '../core/chords';
 import { buildTimeline, type Timeline } from '../core/timeline';
 
@@ -133,9 +134,12 @@ export class Player {
     this.channels = original.parts.map((p) => ({ name: p.name, staves: p.staves, volume: 0.8, muted: false, solo: false }));
     if (acc.length) this.channels.push({ name: '반주', staves: [accStaff], volume: 0.45, muted: false, solo: false });
     this.channels.forEach((c, i) => c.staves.forEach((st) => this.staffToChannel.set(st, i)));
+    const phases = barPhases(this.score);
     for (const pm of this.timeline.measures) {
-      const n = Math.max(1, this.score.measures[pm.measure].timeSig.n);
-      for (let k = 0; k < n; k++) this.beats.push({ time: pm.time + (k * pm.duration) / n, accent: k === 0 });
+      const { length } = this.score.measures[pm.measure];
+      for (const b of measureBeats(this.score, pm.measure, phases[pm.measure])) {
+        this.beats.push({ time: pm.time + (b.offset * pm.duration) / length, accent: b.accent });
+      }
     }
   }
 
@@ -230,8 +234,7 @@ export class Player {
     let pm = ms[0];
     for (const x of ms) if (x.time <= t + 1e-6) pm = x;
     if (!pm) return 0.5;
-    const sig = this.score.measures[pm.measure].timeSig;
-    return pm.duration / Math.max(1, sig.n);
+    return (pm.duration * beatTicks(this.score, pm.measure)) / this.score.measures[pm.measure].length;
   }
 
   play(withCountIn = this.countIn) {
